@@ -161,6 +161,10 @@ func (t translationObject) archiveObject() dtx.Object {
 	return dtx.Object{ClassName: "AXPTranslationObject", Fields: fields, PrimitiveFields: []string{"pid", "isApplicationElement", "didPopuldateAppInfo"}}
 }
 
+var systemWide = translationObject{fields: map[string]any{
+	"pid": int64(0), "objectID": int64(0), "isApplicationElement": false, "didPopuldateAppInfo": false,
+}}
+
 type remoteResponse struct {
 	value any
 	code  uint64
@@ -178,10 +182,8 @@ func (r remoteRequest) marshal() ([]byte, error) {
 	var translation any
 	if r.object != nil {
 		translation = r.object.archiveObject()
-	} else if r.kind == requestFrontmost || r.kind == requestHitTest {
-		translation = dtx.Object{ClassName: "AXPTranslationObject", Fields: map[string]any{
-			"pid": int64(0), "objectID": int64(0), "isApplicationElement": false, "didPopuldateAppInfo": false,
-		}, PrimitiveFields: []string{"pid", "isApplicationElement", "didPopuldateAppInfo"}}
+	} else if r.kind == requestFrontmost || r.kind == requestHitTest || r.attribute == attributeParameterized {
+		translation = systemWide.archiveObject()
 	}
 	return dtx.MarshalArchive(dtx.Object{ClassName: "AXPTranslatorRequest", Fields: map[string]any{
 		"requestType": r.kind, "attributeType": r.attribute, "actionType": r.action, "clientType": int64(2),

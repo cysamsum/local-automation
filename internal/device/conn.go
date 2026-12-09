@@ -36,6 +36,7 @@ type conn struct {
 	geometry       phoneGeometry
 	geometryAt     time.Time
 	springboard    atomic.Uint64
+	placed         atomic.Pointer[placed]
 
 	software hidInput
 }

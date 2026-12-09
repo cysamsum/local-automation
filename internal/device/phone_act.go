@@ -36,7 +36,7 @@ func (p *Phone) readApplication(ctx context.Context, c *conn, client *accessibil
 	if base != nil {
 		read.Within = refText(base.AX.Ref)
 	}
-	return p.model(c, geometry, screen, started, base, read), nil
+	return p.model(ctx, c, client, geometry, screen, started, base, read)
 }
 
 type axSession struct {
@@ -52,6 +52,7 @@ type axSession struct {
 	settled   time.Time
 	animating bool
 	stale     bool
+	measured  bool
 	reread    SnapshotOptions
 }
 

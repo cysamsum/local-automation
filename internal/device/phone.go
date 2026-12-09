@@ -206,6 +206,24 @@ func (g phoneGeometry) digitizer(at Point) accessibility.LayoutPoint {
 	return accessibility.LayoutPoint{X: touch.X * width, Y: touch.Y * height}
 }
 
+func (g phoneGeometry) screen(at accessibility.LayoutPoint) Point {
+	width, height := g.Width, g.Height
+	if g.turns%2 == 1 {
+		width, height = height, width
+	}
+	u, v := at.X/width, at.Y/height
+	for range g.turns {
+		u, v = 1-v, u
+	}
+	return Point{u * g.Width, v * g.Height}
+}
+
+func (g phoneGeometry) fills(frame *accessibility.LayoutFrame) bool {
+	return frame == nil || frame.Width <= 0 || frame.Height <= 0 || slices.ContainsFunc([]Point{{g.Width, g.Height}, {g.Width * g.Scale, g.Height * g.Scale}}, func(size Point) bool {
+		return math.Abs(frame.Width-size.X) < 1 && math.Abs(frame.Height-size.Y) < 1 || math.Abs(frame.Width-size.Y) < 1 && math.Abs(frame.Height-size.X) < 1
+	})
+}
+
 func (g phoneGeometry) edge(at Point) hid.Edge {
 	distances := [4]float64{at.Y, g.Width - at.X, g.Height - at.Y, at.X}
 	nearest := -1
@@ -226,16 +244,19 @@ func (g phoneGeometry) edge(at Point) hid.Edge {
 // the orientation (iOS 27.2 24B5110a), and that space is portrait on an iPad
 // whose display is landscape native (iPadOS 27.2 24B115). Some of
 // SpringBoard's windows report their frames and those of their contents in
-// pixels (iOS 27.2 24B115).
+// pixels (iOS 27.2 24B115). An application the system places on a part of the
+// screen, as one made for a smaller screen, reports its frames in the space of
+// its context, whose transform places them (iOS 27.3 24C65).
 type axSpace struct {
 	geometry      phoneGeometry
 	rotated       bool
 	width, height float64
 	pid, context  uint64
+	transform     *accessibility.Transform
 }
 
-func spaceOf(geometry phoneGeometry, app accessibility.Element) axSpace {
-	return axSpace{geometry: geometry, pid: app.Ref.PID, context: app.Context}.window(app.Frame)
+func spaceOf(geometry phoneGeometry, app accessibility.Element, transform *accessibility.Transform) axSpace {
+	return axSpace{geometry: geometry, pid: app.Ref.PID, context: app.Context, transform: transform}.window(app.Frame)
 }
 
 func (s axSpace) window(frame *accessibility.LayoutFrame) axSpace {
@@ -254,6 +275,9 @@ func (s axSpace) window(frame *accessibility.LayoutFrame) axSpace {
 }
 
 func (s axSpace) point(at accessibility.LayoutPoint) Point {
+	if s.transform != nil {
+		return s.geometry.screen(s.transform.Point(at))
+	}
 	if s.width == 0 {
 		return Point{at.X, at.Y}
 	}
@@ -349,18 +373,21 @@ const (
 	statusBarAutomationType = 25
 )
 
-func modelOf(geometry phoneGeometry, screen *accessibility.Screen, base *PhoneNode) *PhoneModel {
+func modelOf(geometry phoneGeometry, screen *accessibility.Screen, base *PhoneNode, transform *accessibility.Transform) *PhoneModel {
 	model := &PhoneModel{BundleID: screen.BundleID, app: screen.App, nodes: make(map[accessibility.ElementRef]*PhoneNode)}
-	space := spaceOf(geometry, screen.Root.Element)
+	space := spaceOf(geometry, screen.Root.Element, transform)
 	if base != nil {
 		space = base.space
+		if transform != nil {
+			space.geometry, space.transform = geometry, transform
+		}
 	}
 	model.Root = model.convert(space, screen.Root, nil, screen.Focused)
 	if base != nil && base.Inert {
 		walkNodes(model.Root, func(node *PhoneNode) { node.Inert = true })
 	}
 	if screen.System != nil {
-		model.System = model.convert(spaceOf(geometry, screen.System.Element), screen.System, nil, nil)
+		model.System = model.convert(spaceOf(geometry, screen.System.Element, nil), screen.System, nil, nil)
 	}
 	var keyboard, input *PhoneNode
 	walkNodes(model.Root, func(node *PhoneNode) {
@@ -529,11 +556,58 @@ func (p *Phone) readScreen(ctx context.Context, c *conn, client *accessibility.C
 	if err != nil {
 		return nil, err
 	}
-	return p.model(c, geometry, screen, started, base, options), nil
+	return p.model(ctx, c, client, geometry, screen, started, base, options)
 }
 
-func (p *Phone) model(c *conn, geometry phoneGeometry, screen *accessibility.Screen, started time.Time, base *PhoneNode, read SnapshotOptions) *PhoneModel {
-	model := modelOf(geometry, screen, base)
+type placement struct {
+	pid, context   uint64
+	display, turns int
+	width, height  float64
+}
+
+type placed struct {
+	placement
+	transform accessibility.Transform
+}
+
+// The system moves and scales an application it places without telling, so
+// the transform is measured once and again after a tap that would miss.
+func (p *Phone) placed(ctx context.Context, c *conn, client *accessibility.Client, geometry phoneGeometry, pid, context uint64) (*accessibility.Transform, error) {
+	at := placement{pid: pid, context: context, display: geometry.display.ID, turns: geometry.turns, width: geometry.Width, height: geometry.Height}
+	if known := c.placed.Load(); known != nil && known.placement == at {
+		return &known.transform, nil
+	}
+	started := time.Now()
+	batch := &accessibility.Batch{}
+	measured := batch.Transform(context, geometry.display.ID)
+	if err := client.Run(ctx, batch); err != nil {
+		return nil, err
+	}
+	if measured.Code != 0 {
+		p.connection.trace(started, "placed", "error "+strconv.FormatUint(measured.Code, 10), time.Since(started))
+		return nil, nil
+	}
+	c.placed.Store(&placed{placement: at, transform: measured.Value})
+	origin := geometry.screen(measured.Value.Origin)
+	p.connection.trace(started, "placed", "pid "+strconv.FormatUint(pid, 10)+" at "+pointText(origin)+", scale "+
+		strconv.FormatFloat(math.Hypot(measured.Value.X.X, measured.Value.X.Y), 'f', 3, 64), time.Since(started))
+	return &measured.Value, nil
+}
+
+func (p *Phone) model(ctx context.Context, c *conn, client *accessibility.Client, geometry phoneGeometry, screen *accessibility.Screen, started time.Time, base *PhoneNode, read SnapshotOptions) (*PhoneModel, error) {
+	app := screen.Root.Element
+	pid, context, apart := app.Ref.PID, app.Context, screen.BundleID != springboardBundleID && !geometry.fills(app.Frame)
+	if base != nil {
+		pid, context, apart = base.space.pid, base.space.context, base.space.transform != nil
+	}
+	var transform *accessibility.Transform
+	if apart && context != 0 {
+		var err error
+		if transform, err = p.placed(ctx, c, client, geometry, pid, context); err != nil {
+			return nil, err
+		}
+	}
+	model := modelOf(geometry, screen, base, transform)
 	model.generation = c.ax.current()
 	model.read = read
 	root := "the application"
@@ -547,7 +621,7 @@ func (p *Phone) model(c *conn, geometry phoneGeometry, screen *accessibility.Scr
 			strings.Join(common.Map(model.Truncated, func(node *PhoneNode) string { return refText(node.AX.Ref) + " " + describeElement(node.AX) }), ", "))
 	}
 	c.ax.answered(screen.App.Ref.PID)
-	return model
+	return model, nil
 }
 
 func (p *Phone) Snapshot(ctx context.Context, options SnapshotOptions) (*View, error) {

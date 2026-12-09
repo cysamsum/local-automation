@@ -90,7 +90,10 @@ func (p *Phone) Find(ctx context.Context, selectors []*Selector, depth int64) (*
 			p.connection.trace(started, "find.skipped", waits+", "+screen.BundleID+" pid "+strconv.FormatUint(screen.App.Ref.PID, 10)+" is in front", time.Since(started))
 			return (*PhoneModel)(nil), nil
 		}
-		model := p.model(c, geometry, screen, started, base, SnapshotOptions{Depth: depth, Within: within})
+		model, err := p.model(ctx, c, client, geometry, screen, started, base, SnapshotOptions{Depth: depth, Within: within})
+		if err != nil {
+			return nil, err
+		}
 		p.connection.trace(started, "find.read", waits+", "+strconv.Itoa(len(model.nodes))+" nodes of "+screen.BundleID+", "+strconv.Itoa(len(model.Truncated))+" cut off, "+strconv.FormatUint(c.events.screen.Load()-seen, 10)+" screen changes since", time.Since(started))
 		return model, nil
 	})

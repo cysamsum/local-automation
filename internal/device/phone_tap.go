@@ -211,6 +211,7 @@ func (s *axSession) aim(ctx context.Context, target *PhoneNode) (Point, string, 
 		}
 	}
 	if hit.Code != 0 {
+		s.missed(target)
 		return Point{}, "the device does not tell which element is at " + pointText(at), nil
 	}
 	var reached accessibility.Element
@@ -241,12 +242,20 @@ func (s *axSession) aim(ctx context.Context, target *PhoneNode) (Point, string, 
 	if target.Inert {
 		return Point{}, name + " is behind a modal view, as a sheet or an alert", nil
 	}
+	s.missed(target)
 	reason := "a tap at " + pointText(at) + " would reach " + describeElement(reached) + " of " + s.process(ctx, reached.Ref.PID) + ", not " + name +
 		" of " + s.process(ctx, target.AX.Ref.PID)
 	if reached.Ref.PID == target.AX.Ref.PID {
 		reason += "; input.tap at the element's point taps there regardless"
 	}
 	return Point{}, reason, nil
+}
+
+func (s *axSession) missed(target *PhoneNode) {
+	if target.space.transform != nil && !s.measured {
+		s.measured, s.stale = true, true
+		s.conn.placed.Store(nil)
+	}
 }
 
 func (s *axSession) process(ctx context.Context, pid uint64) string {
