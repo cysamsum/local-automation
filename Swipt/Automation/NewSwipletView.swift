@@ -70,7 +70,9 @@ struct NewSwipletView: View {
                 Button("Cancel") { dismiss() }
             }
         }
-        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.swiplet]) { result in
+        // File providers can report a .swiplet archive as ZIP or generic data.
+        // Validate its archive and manifest after copying it, rather than relying on its UTI.
+        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.data]) { result in
             switch result {
             case .success(let file):
                 importFile(file)
