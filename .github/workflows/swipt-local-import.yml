@@ -1,0 +1,140 @@
+name: Build local file import fix
+on:
+  push:
+    branches: [codex/swipt-local-import-fix]
+    paths:
+      - '.github/workflows/swipt-local-import.yml'
+      - 'swipt-import-fix/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: swipt-local-import-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ios:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: upstream
+        shell: bash
+    steps:
+      - name: Checkout build support
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          path: build-support
+          persist-credentials: false
+      - name: Checkout pinned upstream
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: swipt-automation/swipt
+          ref: ee82d6461df6c2bc5e50a90993f49647c2fc4715
+          submodules: true
+          path: upstream
+          persist-credentials: false
+      - name: Materialize patch and checks
+        working-directory: .
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path('build-support/swipt-import-fix')
+          root.mkdir(parents=True, exist_ok=True)
+          files = json.loads(r'''{"local-import.patch": "--- a/Swipt/Automation/NewSwipletView.swift\n+++ b/Swipt/Automation/NewSwipletView.swift\n@@ -70,7 +70,9 @@\n                 Button(\"Cancel\") { dismiss() }\n             }\n         }\n-        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.swiplet]) { result in\n+        // File providers can report a .swiplet archive as ZIP or generic data.\n+        // Validate its archive and manifest after copying it, rather than relying on its UTI.\n+        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.data]) { result in\n             switch result {\n             case .success(let file):\n                 importFile(file)\n--- a/internal/automation/host.go\n+++ b/internal/automation/host.go\n@@ -217,6 +217,10 @@\n }\n \n func (h *Host) runner(id string) (*runner, error) {\n+\treturn h.loadRunner(id, false)\n+}\n+\n+func (h *Host) loadRunner(id string, installing bool) (*runner, error) {\n \tif err := CheckID(id); err != nil {\n \t\treturn nil, err\n \t}\n@@ -229,7 +233,8 @@\n \t\treturn nil, errClosed\n \t}\n \tdirectory := filepath.Join(h.options.Directory, id)\n-\tif _, err := os.Stat(filepath.Join(directory, ManifestFile)); err != nil || h.removing == id {\n+\t_, manifestErr := os.Stat(filepath.Join(directory, ManifestFile))\n+\tif manifestErr != nil && !(installing && errors.Is(manifestErr, fs.ErrNotExist)) || h.removing == id {\n \t\treturn nil, E.Cause1(ErrNotFound, E.New(\"there is no swiplet \", strconv.Quote(id)))\n \t}\n \t_, err := os.Stat(filepath.Join(directory, serviceFile))\n@@ -305,7 +310,12 @@\n \tif err != nil {\n \t\treturn err\n \t}\n-\tr, err := h.runner(contents.Manifest.ID)\n+\t// An interrupted install can leave data behind without a manifest. Only the\n+\t// installer may create a runner for that directory, after validating the archive.\n+\tif err = os.MkdirAll(filepath.Join(directory, DataFolder), 0o755); err != nil {\n+\t\treturn err\n+\t}\n+\tr, err := h.loadRunner(contents.Manifest.ID, true)\n \tif err != nil {\n \t\treturn err\n \t}\n--- /dev/null\n+++ b/internal/automation/install_recovery_test.go\n@@ -0,0 +1,113 @@\n+//go:build cgo\n+\n+package automation\n+\n+import (\n+\t\"archive/zip\"\n+\t\"bytes\"\n+\t\"errors\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"testing\"\n+)\n+\n+func recoveryArchive(t *testing.T) Archive {\n+\tt.Helper()\n+\tvar data bytes.Buffer\n+\twriter := zip.NewWriter(&data)\n+\tfor name, text := range map[string]string{\n+\t\tManifestFile: `{\"id\":\"recover-local\",\"name\":\"Recovery\",\"version\":\"1\",\"minimumAPILevel\":4,\"platforms\":{\"ios\":{\"minimumVersion\":\"17\"}}}`,\n+\t\t\"src/ios/app.js\": \"// replacement interface\",\n+\t} {\n+\t\tfile, err := writer.Create(name)\n+\t\tif err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tif _, err = file.Write([]byte(text)); err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t}\n+\tif err := writer.Close(); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\treader, err := zip.NewReader(bytes.NewReader(data.Bytes()), int64(data.Len()))\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tarchive, err := ReadArchive(reader)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\treturn archive\n+}\n+\n+func TestInstallRecoversMissingManifest(t *testing.T) {\n+\tfor _, withData := range []bool{false, true} {\n+\t\tt.Run(map[bool]string{false: \"empty-directory\", true: \"preserved-data\"}[withData], func(t *testing.T) {\n+\t\t\thost := New(Options{Directory: t.TempDir(), Caches: t.TempDir()})\n+\t\t\tt.Cleanup(host.Close)\n+\t\t\tarchive := recoveryArchive(t)\n+\t\t\tdirectory := filepath.Join(host.options.Directory, archive.Manifest.ID)\n+\t\t\tif err := os.MkdirAll(filepath.Join(directory, SourceFolder), 0o755); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif err := os.WriteFile(filepath.Join(directory, SourceFolder, \"stale.js\"), []byte(\"old\"), 0o600); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tdataPath := filepath.Join(directory, DataFolder, \"settings.json\")\n+\t\t\tif withData {\n+\t\t\t\tif err := os.MkdirAll(filepath.Dir(dataPath), 0o755); err != nil {\n+\t\t\t\t\tt.Fatal(err)\n+\t\t\t\t}\n+\t\t\t\tif err := os.WriteFile(dataPath, []byte(`{\"enabled\":true}`), 0o600); err != nil {\n+\t\t\t\t\tt.Fatal(err)\n+\t\t\t\t}\n+\t\t\t}\n+\t\t\tif _, err := host.runner(archive.Manifest.ID); !errors.Is(err, ErrNotFound) {\n+\t\t\t\tt.Fatalf(\"ordinary runner accepted a missing manifest: %v\", err)\n+\t\t\t}\n+\t\t\tif err := host.install(archive); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif _, err := host.Swiplet(archive.Manifest.ID); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif data, err := os.ReadFile(filepath.Join(directory, \"src/ios/app.js\")); err != nil || string(data) != \"// replacement interface\" {\n+\t\t\t\tt.Fatalf(\"replacement source: %q, %v\", data, err)\n+\t\t\t}\n+\t\t\tif _, err := os.Stat(filepath.Join(directory, SourceFolder, \"stale.js\")); !errors.Is(err, os.ErrNotExist) {\n+\t\t\t\tt.Fatalf(\"stale source survived: %v\", err)\n+\t\t\t}\n+\t\t\tif _, err := os.Stat(filepath.Join(directory, DataFolder)); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif withData {\n+\t\t\t\tif data, err := os.ReadFile(dataPath); err != nil || string(data) != `{\"enabled\":true}` {\n+\t\t\t\t\tt.Fatalf(\"user data changed: %q, %v\", data, err)\n+\t\t\t\t}\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestReadArchiveRejectsUnrelatedFiles(t *testing.T) {\n+\tvar data bytes.Buffer\n+\twriter := zip.NewWriter(&data)\n+\tfile, err := writer.Create(\"document.txt\")\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif _, err = file.Write([]byte(\"not a swiplet\")); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif err = writer.Close(); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\treader, err := zip.NewReader(bytes.NewReader(data.Bytes()), int64(data.Len()))\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif _, err = ReadArchive(reader); err == nil {\n+\t\tt.Fatal(\"an unrelated ZIP was accepted as a swiplet\")\n+\t}\n+}\n", "check-import-types.swift": "import Foundation\nimport UniformTypeIdentifiers\n\nlet source = try String(contentsOfFile: \"Swipt/Automation/NewSwipletView.swift\", encoding: .utf8)\nprecondition(source.contains(\"allowedContentTypes: [.data]\"), \"The importer must accept generic file-provider data\")\nlet swiplet = UTType(exportedAs: \"io.nekohasekai.swipt.swiplet\", conformingTo: .zip)\nfor reportedType in [UTType.zip, .data, .init(filenameExtension: \"swiplet\", conformingTo: .data)!] {\n    precondition(reportedType.conforms(to: .data), \"Generic file-provider type is still excluded\")\n}\nprecondition(!UTType.zip.conforms(to: swiplet), \"The regression fixture must fail the former dedicated-type filter\")\nprecondition(!UTType.data.conforms(to: swiplet), \"The regression fixture must fail the former dedicated-type filter\")\nprecondition(!UTType.directory.conforms(to: .data), \"Directories must remain navigation targets\")\nprint(\"PASS: ZIP and generic-data reports pass the new filter; the former filter excluded them; directories are excluded.\")\n", "package-source.py": "from pathlib import Path\nimport hashlib\nimport json\nimport subprocess\nimport zipfile\n\nroot = Path.cwd()\noutput = root / \"dist\"\noutput.mkdir(exist_ok=True)\ncommit = subprocess.check_output([\"git\", \"rev-parse\", \"HEAD\"], text=True).strip()\ntracked = subprocess.check_output([\"git\", \"ls-files\", \"-z\"])\nfiles = [n.decode() for n in tracked.split(b\"\\0\") if n]\nfiles.append(\"internal/automation/install_recovery_test.go\")\nwith zipfile.ZipFile(output / \"LocalAutomation-source.zip\", \"w\", zipfile.ZIP_DEFLATED) as archive:\n    for name in sorted(set(files)):\n        path = root / name\n        if path.is_file():\n            archive.write(path, \"LocalAutomation/\" + name)\n    support = root.parent / \"build-support\" / \"swipt-import-fix\"\n    for path in support.iterdir():\n        if path.is_file():\n            archive.write(path, \"build-support/\" + path.name)\nmetadata = {\n    \"upstream\": \"https://github.com/swipt-automation/swipt\",\n    \"upstream_commit\": commit,\n    \"display_name\": \"LocalAutomation\",\n    \"bundle_identifier\": \"com.cysamsum.localautomation\",\n    \"fixes\": [\"Accept generic file-provider data before archive validation\", \"Recover incomplete package directories while preserving data\"],\n    \"signed\": False,\n    \"device_validation\": False,\n}\n(output / \"build-info.json\").write_text(json.dumps(metadata, indent=2) + \"\\n\")\nprint(json.dumps(metadata))\n"}''')
+          for name, content in files.items():
+              (root / name).write_text(content, encoding='utf-8')
+          PY
+      - name: Select Xcode
+        run: bash .github/select_xcode.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+      - name: Apply local fixes and preserve exact source
+        run: |
+          git apply --check ../build-support/swipt-import-fix/local-import.patch
+          git apply ../build-support/swipt-import-fix/local-import.patch
+          gofmt -w internal/automation/host.go internal/automation/install_recovery_test.go
+          git diff --check
+          python3 ../build-support/swipt-import-fix/package-source.py
+          cp ../build-support/swipt-import-fix/local-import.patch dist/
+          cp LICENSE dist/LICENSE.txt
+      - name: Verify native file type matching
+        run: swift ../build-support/swipt-import-fix/check-import-types.swift | tee dist/import-types.log
+      - name: Build automation runtime
+        run: make runtime
+      - name: Verify missing-manifest regression and archive validation
+        run: |
+          set -o pipefail
+          cp internal/automation/host.go "$RUNNER_TEMP/host-fixed.go"
+          git show HEAD:internal/automation/host.go > internal/automation/host.go
+          set +e
+          go test -ldflags=-checklinkname=0 ./internal/automation -run TestInstallRecoversMissingManifest -v > dist/baseline-recovery.log 2>&1
+          baseline_status=$?
+          set -e
+          cp "$RUNNER_TEMP/host-fixed.go" internal/automation/host.go
+          cat dist/baseline-recovery.log
+          if [ "$baseline_status" -eq 0 ] || ! grep -q 'there is no swiplet' dist/baseline-recovery.log; then
+            echo 'The baseline did not reproduce the missing-manifest regression.' >&2
+            exit 1
+          fi
+          test -z "$(gofmt -l internal/automation/host.go internal/automation/install_recovery_test.go)"
+          go test -ldflags=-checklinkname=0 ./internal/automation -run 'TestInstallRecoversMissingManifest|TestReadArchiveRejectsUnrelatedFiles' -v 2>&1 | tee dist/fixed-recovery.log
+      - name: Build Apple library
+        run: go run ./internal/cmd/build_libswipt -target ios/arm64
+      - name: Set up React Native frameworks
+        run: bun dev frameworks
+      - name: Build unsigned iOS application
+        run: |
+          set -o pipefail
+          make runtime_bundle
+          xcodebuild archive -skipMacroValidation -derivedDataPath build/DerivedData -scheme Swipt -configuration Release -destination 'generic/platform=iOS' -archivePath build/LocalAutomation.xcarchive CODE_SIGNING_ALLOWED=NO SWIPT_VERSION=0.1.0 SWIPT_BUILD=10001 INFOPLIST_KEY_CFBundleDisplayName=LocalAutomation PRODUCT_BUNDLE_IDENTIFIER=com.cysamsum.localautomation 2>&1 | tee dist/xcodebuild.log | xcbeautify
+          mkdir -p build/local-package/Payload
+          ditto build/LocalAutomation.xcarchive/Products/Applications/Swipt.app build/local-package/Payload/Swipt.app
+          find build/local-package/Payload/Swipt.app/Frameworks -type d \( -name Headers -o -name PrivateHeaders -o -name Modules \) -prune -exec rm -rf {} +
+          (cd build/local-package && zip -qry ../../dist/LocalAutomation-0.1.0-localimport.1-unsigned.ipa Payload)
+          python3 - <<'PY'
+          import json, plistlib, zipfile
+          from pathlib import Path
+          ipa = Path('dist/LocalAutomation-0.1.0-localimport.1-unsigned.ipa')
+          with zipfile.ZipFile(ipa) as archive:
+              assert archive.testzip() is None
+              info = plistlib.loads(archive.read('Payload/Swipt.app/Info.plist'))
+              assert info['CFBundleIdentifier'] == 'com.cysamsum.localautomation'
+              assert info['CFBundleDisplayName'] == 'LocalAutomation'
+              assert info['CFBundleVersion'] == '10001'
+          Path('dist/ipa-validation.json').write_text(json.dumps({'zip_valid': True, 'bundle_identifier': info['CFBundleIdentifier'], 'build': info['CFBundleVersion'], 'signed': False}, indent=2) + '\n')
+          PY
+          (cd dist && shasum -a 256 *.ipa *source.zip local-import.patch > SHA256SUMS.txt)
+      - name: Upload IPA and matching source
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAutomation-local-import-fix
+          path: |
+            upstream/dist/*.ipa
+            upstream/dist/*source.zip
+            upstream/dist/local-import.patch
+            upstream/dist/LICENSE.txt
+            upstream/dist/*info.json
+            upstream/dist/*validation.json
+            upstream/dist/SHA256SUMS.txt
+            upstream/dist/import-types.log
+            upstream/dist/fixed-recovery.log
+            upstream/dist/baseline-recovery.log
+          retention-days: 14
+          if-no-files-found: error
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAutomation-build-diagnostics
+          path: upstream/dist/
+          retention-days: 7
+          if-no-files-found: ignore
