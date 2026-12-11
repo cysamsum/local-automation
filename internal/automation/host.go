@@ -217,6 +217,10 @@ func (h *Host) swiplet(directory string, manifest Manifest) Swiplet {
 }
 
 func (h *Host) runner(id string) (*runner, error) {
+	return h.loadRunner(id, false)
+}
+
+func (h *Host) loadRunner(id string, installing bool) (*runner, error) {
 	if err := CheckID(id); err != nil {
 		return nil, err
 	}
@@ -229,7 +233,8 @@ func (h *Host) runner(id string) (*runner, error) {
 		return nil, errClosed
 	}
 	directory := filepath.Join(h.options.Directory, id)
-	if _, err := os.Stat(filepath.Join(directory, ManifestFile)); err != nil || h.removing == id {
+	_, manifestErr := os.Stat(filepath.Join(directory, ManifestFile))
+	if manifestErr != nil && !(installing && errors.Is(manifestErr, fs.ErrNotExist)) || h.removing == id {
 		return nil, E.Cause1(ErrNotFound, E.New("there is no swiplet ", strconv.Quote(id)))
 	}
 	_, err := os.Stat(filepath.Join(directory, serviceFile))
@@ -305,7 +310,12 @@ func (h *Host) install(contents Archive) error {
 	if err != nil {
 		return err
 	}
-	r, err := h.runner(contents.Manifest.ID)
+	// An interrupted install can leave data behind without a manifest. Only the
+	// installer may create a runner for that directory, after validating the archive.
+	if err = os.MkdirAll(filepath.Join(directory, DataFolder), 0o755); err != nil {
+		return err
+	}
+	r, err := h.loadRunner(contents.Manifest.ID, true)
 	if err != nil {
 		return err
 	}
