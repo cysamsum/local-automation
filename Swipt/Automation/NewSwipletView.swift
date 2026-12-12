@@ -70,9 +70,7 @@ struct NewSwipletView: View {
                 Button("Cancel") { dismiss() }
             }
         }
-        // Providers may report a generic item or content type without data conformance.
-        // Let the archive and manifest validation decide whether the selected file is a swiplet.
-        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.item, .content]) { result in
+        .importedFilePicker(isPresented: $isPickingFile) { result in
             switch result {
             case .success(let file):
                 importFile(file)
