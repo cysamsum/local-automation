@@ -70,9 +70,9 @@ struct NewSwipletView: View {
                 Button("Cancel") { dismiss() }
             }
         }
-        // File providers can report a .swiplet archive as ZIP or generic data.
-        // Validate its archive and manifest after copying it, rather than relying on its UTI.
-        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.data]) { result in
+        // Providers may classify an unknown extension as an item without data conformance.
+        // Let the archive and manifest validation decide whether the selected file is a swiplet.
+        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.item]) { result in
             switch result {
             case .success(let file):
                 importFile(file)

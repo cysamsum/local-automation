@@ -142,7 +142,12 @@ final class SwipletStore {
         let file = try Self.temporaryFile()
         do {
             try await Task.detached(priority: .userInitiated) {
-                try picked.withPickedFile { try FileManager.default.copyItem(at: $0, to: file) }
+                try picked.withPickedFile { selected in
+                    guard try selected.resourceValues(forKeys: [.isDirectoryKey]).isDirectory != true else {
+                        throw MessageError(String(localized: "The file is not a swiplet."))
+                    }
+                    try FileManager.default.copyItem(at: selected, to: file)
+                }
             }.value
             return try Self.preview(of: file)
         } catch {
